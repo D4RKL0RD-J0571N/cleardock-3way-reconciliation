@@ -1,0 +1,15 @@
+{
+  "name": "cleardock-3way-reconciliation",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "ClearDock — Unified 3-Way Inventory Reconciliation & Goods Receipt Closure Suite (Web React/TS & Desktop .NET WPF).",
+  "scripts": {
+    "dev": "npm --prefix web run dev",
+    "lint": "npm --prefix web run lint && dotnet build src/dotnet/Acr.sln -c Release --nologo",
+    "test": "dotnet test src/dotnet/Acr.sln --nologo && npm --prefix web run test",
+    "build": "npm --prefix web run build && dotnet build src/dotnet/Acr.sln -c Release --nologo",
+    "package:release": "node scripts/package-release.mjs"
+  },
+  "license": "MIT"
+}

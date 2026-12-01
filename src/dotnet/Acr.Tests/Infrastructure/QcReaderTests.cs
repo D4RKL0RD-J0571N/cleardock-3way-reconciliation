@@ -1,0 +1,457 @@
+using System.Diagnostics;
+using System.Globalization;
+using System.IO.Compression;
+using System.Text;
+using Acr.Core.Models;
+using Acr.Infrastructure.Excel;
+using Acr.Infrastructure.Receiving;
+using Acr.Infrastructure.Safety;
+using DocumentFormat.OpenXml;
+using DocumentFormat.OpenXml.Packaging;
+using DocumentFormat.OpenXml.Spreadsheet;
+
+namespace Acr.Tests.Infrastructure;
+
+public sealed class QcReaderTests : IDisposable
+{
+    private static readonly string ProductionDataDir =
+        Environment.GetEnvironmentVariable("CLEARDOCK_CORPUS_DIR") ?? Path.Combine(Path.GetTempPath(), "ClearDock_DisabledCorpus");
+    private static readonly string ProductionDailyLogPath =
+        Environment.GetEnvironmentVariable("CLEARDOCK_DAILY_LOG_PATH") ?? Path.Combine(Path.GetTempPath(), "ClearDock_Daily_Operations_Log.xlsx");
+
+    private readonly string _tempRoot;
+    private readonly OperationalSafetyGuard _testingGuard;
+
+    public QcReaderTests()
+    {
+        _tempRoot = Path.Combine(Path.GetTempPath(), $"AcrQcTests_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(_tempRoot);
+        _testingGuard = new OperationalSafetyGuard(
+            OperationalSafetyMode.Testing,
+            ProductionDataDir,
+            ProductionDailyLogPath,
+            _tempRoot);
+    }
+
+    public void Dispose()
+    {
+        try
+        {
+            if (Directory.Exists(_tempRoot))
+                Directory.Delete(_tempRoot, recursive: true);
+        }
+        catch (IOException)
+        {
+        }
+        catch (UnauthorizedAccessException)
+        {
+        }
+    }
+
+    [Fact]
+    public void Read_SyntheticQcWorkbook_MatchesPythonReferenceTotalsAndFlags()
+    {
+        string path = CreateSyntheticQcWorkbook("synthetic_qc.xlsx", includeTrailingBloat: false);
+
+        QcInspectionReport report = QcReader.Read(path, _testingGuard);
+
+        Assert.Equal("TEST-999", report.ContainerId);
+        Assert.Equal("Analista Pruebas", report.Metadata["responsible"]);
+        Assert.Equal("4100009999", report.Metadata["nationalization_po"]);
+        Assert.Equal(5, report.Items.Count);
+        Assert.Equal(17, report.TotalCalculatedCartons);
+        Assert.Equal(2410, report.TotalCalculatedUnits);
+        Assert.Contains(QuantityEngineFlags.FlagQcComplementWithoutCartonCount, report.Items[1].CalculationResult!.Flags);
+        Assert.Contains(QuantityEngineFlags.FlagSharedCartonPrimary, report.Items[2].CalculationResult!.Flags);
+        Assert.Contains(QuantityEngineFlags.FlagSharedCartonSecondary, report.Items[3].CalculationResult!.Flags);
+        Assert.Contains(QuantityEngineFlags.FlagVarianteSueltaRow, report.Items[4].CalculationResult!.Flags);
+    }
+
+    [Fact]
+    public void Read_Imp218_RealDataFiles_ExtractsAllMaterialsWithNonZeroPhysicalUnits()
+    {
+        string qcPath = Path.Combine(ProductionDataDir, "IMP-218", "Informacion General", "IMP 218 CONTROL CALIDAD.xlsm");
+        string closurePath = Path.Combine(ProductionDataDir, "IMP-218", "CIERRE_IMP 218 CONTROL CALIDAD.xlsm");
+
+        if (!File.Exists(qcPath) || !File.Exists(closurePath))
+            return; // Skip gracefully if running on machine without local production directory
+
+        var pipelineResult = ReceivingPipeline.Execute(new ReceivingPipelineOptions
+        {
+            QcFilePath = qcPath,
+            ClosureTemplatePath = closurePath,
+            SafetyGuard = _testingGuard
+        });
+
+        // Asegurar que no hay regresión y que los materiales escolares (SUMA) no se omitan como pie de página
+        var items = pipelineResult.Comparison.Items;
+        Assert.Equal(8, items.Count);
+
+        var mat1331868 = items.First(i => i.MaterialCode == "1331868");
+        Assert.Equal(18000, mat1331868.DeclaredUnits);
+        Assert.Equal(18000, mat1331868.PhysicalUnits);
+        Assert.Equal(75, mat1331868.DeclaredCartons);
+        Assert.Equal(75, mat1331868.PhysicalCartons);
+        Assert.Equal(DiscrepancyType.ExactMatch, mat1331868.DiscrepancyType);
+
+        var mat1331862 = items.First(i => i.MaterialCode == "1331862");
+        Assert.Equal(14000, mat1331862.DeclaredUnits);
+        Assert.Equal(14000, mat1331862.PhysicalUnits);
+        Assert.Equal(140, mat1331862.DeclaredCartons);
+        Assert.Equal(140, mat1331862.PhysicalCartons);
+        Assert.Equal(DiscrepancyType.ExactMatch, mat1331862.DiscrepancyType);
+
+        var mat1331861 = items.First(i => i.MaterialCode == "1331861");
+        Assert.Equal(8160, mat1331861.DeclaredUnits);
+        Assert.Equal(8160, mat1331861.PhysicalUnits);
+        Assert.Equal(34, mat1331861.DeclaredCartons);
+        Assert.Equal(34, mat1331861.PhysicalCartons);
+        Assert.Equal(DiscrepancyType.ExactMatch, mat1331861.DiscrepancyType);
+    }
+
+    [Fact]
+    public void Read_MissingFile_ThrowsFileNotFoundException()
+    {
+        string missing = Path.Combine(_tempRoot, "does_not_exist.xlsm");
+        Assert.Throws<FileNotFoundException>(() => QcReader.Read(missing, _testingGuard));
+    }
+
+    [Fact]
+    public void Read_TrailingEmptyStyledRowsAndRowGaps_ExitsAt15BlankRows()
+    {
+        string path = CreateSyntheticQcWorkbook("trailing_bloat.xlsx", includeTrailingBloat: true);
+
+        QcInspectionReport report = QcReader.Read(path, _testingGuard);
+
+        Assert.Equal(5, report.Items.Count);
+        Assert.Equal(17, report.TotalCalculatedCartons);
+        Assert.Equal(2410, report.TotalCalculatedUnits);
+    }
+
+    [Fact]
+    public void Read_SparseColumnsRichTextSharedStringsErrorsAndZeroPrk_HandlesOpenXmlEdgeCases()
+    {
+        string path = CreateEdgeCaseQcWorkbook("edge_cases.xlsx");
+
+        QcInspectionReport report = QcReader.Read(path, _testingGuard);
+
+        Assert.Equal(2, report.Items.Count);
+        QcInspectionItem first = report.Items[0];
+        Assert.Equal("MAT-1001", first.MaterialCode);
+        Assert.Equal("Rich Text Desc", first.Description);
+        Assert.Equal("UN", first.Uom);
+        Assert.Null(first.ReportedDiff);
+        Assert.Equal(2, first.CalculationResult!.FullCartonsUsed);
+        Assert.Equal(12, first.CalculationResult!.UnitsPerFullCartonUsed);
+        Assert.Equal(24, first.CalculationResult!.CalculatedUnits);
+
+        QcInspectionItem second = report.Items[1];
+        Assert.Equal("PRK", second.Uom);
+        Assert.Equal(4, second.FullCartons);
+        Assert.Null(second.UnitsInComplement);
+    }
+
+    [Fact]
+    public void WorkbookSignatureScanner_SkipsLockfilesAndDistinguishesControlDataVsCierreRecep()
+    {
+        string qcPath = CreateSimpleWorkbook("qc_only.xlsm", ["CONTROL DATA"], hasVba: true);
+        string closureWithControlName = CreateSimpleWorkbook("closure.xlsm", ["STOCK CONTROL DE INVENTARIO", "CIERRE RECEP"], hasVba: true);
+        string hybridPath = CreateSimpleWorkbook("hybrid.xlsm", ["CONTROL DATA", "CIERRE RECEP"], hasVba: false);
+        string lockPath = Path.Combine(_tempRoot, "~$qc_only.xlsm");
+        File.WriteAllText(lockPath, "office-lock-bytes");
+
+        Assert.True(WorkbookSignatureScanner.IsLockOrTempFile(lockPath));
+        Assert.Equal(WorkbookKind.Unknown, WorkbookSignatureScanner.Inspect(lockPath, _testingGuard).Kind);
+        Assert.Equal(WorkbookKind.QcInspection, WorkbookSignatureScanner.Inspect(qcPath, _testingGuard).Kind);
+        Assert.Equal(WorkbookKind.ReceivingClosure, WorkbookSignatureScanner.Inspect(closureWithControlName, _testingGuard).Kind);
+        Assert.Equal(WorkbookKind.HybridQcAndClosure, WorkbookSignatureScanner.Inspect(hybridPath, _testingGuard).Kind);
+
+        IReadOnlyList<WorkbookSignature> scanned = WorkbookSignatureScanner.ScanDirectory(_tempRoot, recursive: false, _testingGuard);
+        Assert.Equal(3, scanned.Count);
+        Assert.DoesNotContain(scanned, s => Path.GetFileName(s.FilePath).StartsWith("~$", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void WorkbookSignatureScanner_NtfsJunctionCycle_CompletesWithoutPathTooLongException()
+    {
+        string loopRoot = Path.Combine(_tempRoot, "loop_scan");
+        string subDir = Path.Combine(loopRoot, "sub");
+        Directory.CreateDirectory(subDir);
+        string validBook = Path.Combine(subDir, "valid_in_loop.xlsx");
+        File.Copy(CreateSimpleWorkbook("temp_src.xlsx", ["CONTROL DATA"], hasVba: false), validBook);
+        File.Delete(Path.Combine(_tempRoot, "temp_src.xlsx"));
+
+        string junctionPath = Path.Combine(subDir, "back_to_parent");
+        if (!TryCreateNtfsJunction(junctionPath, loopRoot))
+            return;
+
+        IReadOnlyList<WorkbookSignature> withGuard = WorkbookSignatureScanner.ScanDirectory(loopRoot, recursive: true, _testingGuard);
+        IReadOnlyList<WorkbookSignature> withoutGuard = WorkbookSignatureScanner.ScanDirectory(loopRoot, recursive: true);
+
+        WorkbookSignature sig = Assert.Single(withGuard);
+        Assert.Equal(WorkbookKind.QcInspection, sig.Kind);
+        Assert.Single(withoutGuard);
+    }
+
+    [Fact]
+    public void WorkbookSignatureScanner_CaseInsensitiveWorkbookXmlEntry_DetectsSheets()
+    {
+        string path = Path.Combine(_tempRoot, "uppercase_entry.xlsx");
+        using (ZipArchive zip = ZipFile.Open(path, ZipArchiveMode.Create))
+        {
+            ZipArchiveEntry entry = zip.CreateEntry("XL/WORKBOOK.XML");
+            using var writer = new StreamWriter(entry.Open(), Encoding.UTF8);
+            writer.Write(
+                "<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">" +
+                "<sheets><sheet name=\"CIERRE RECEP\" sheetId=\"1\" r:id=\"rId1\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"/></sheets>" +
+                "</workbook>");
+        }
+
+        WorkbookSignature sig = WorkbookSignatureScanner.Inspect(path, _testingGuard);
+        Assert.Equal(WorkbookKind.ReceivingClosure, sig.Kind);
+    }
+
+    [Fact]
+    public void QcReader_SumReportTotalsOverflow_ThrowsOverflowException()
+    {
+        string path = Path.Combine(_tempRoot, "sum_overflow.xlsx");
+        using (SpreadsheetDocument doc = SpreadsheetDocument.Create(path, SpreadsheetDocumentType.Workbook))
+        {
+            SheetData sheetData = InitializeSingleSheetWorkbook(doc, "CONTROL DATA");
+            AppendSyntheticMetadataAndHeaders(sheetData);
+            sheetData.AppendChild(BuildRow(7,
+                ("A7", "1"), ("C7", "2001"), ("D7", "OVERFLOW A"),
+                ("G7", "1500000"), ("H7", "1000")));
+            sheetData.AppendChild(BuildRow(8,
+                ("A8", "2"), ("C8", "2002"), ("D8", "OVERFLOW B"),
+                ("G8", "1500000"), ("H8", "1000")));
+            doc.WorkbookPart!.Workbook!.Save();
+        }
+
+        Assert.Throws<OverflowException>(() => QcReader.Read(path, _testingGuard));
+    }
+
+    [Fact]
+    public void Read_OptionalCorpusSampleCopy_WhenEnvConfigured_Succeeds()
+    {
+        string source = Path.Combine(ProductionDataDir, @"IMP-SAMPLE-01\QC.xlsm");
+        if (!File.Exists(source))
+            return;
+
+        string isolatedCopy = Path.Combine(_tempRoot, Path.GetFileName(source));
+        File.Copy(source, isolatedCopy, overwrite: true);
+
+        QcInspectionReport report = QcReader.Read(isolatedCopy, _testingGuard);
+
+        Assert.NotEmpty(report.Items);
+        Assert.True(report.TotalCalculatedUnits >= 0);
+    }
+
+    private string CreateSyntheticQcWorkbook(string filename, bool includeTrailingBloat)
+    {
+        string path = Path.Combine(_tempRoot, filename);
+        using SpreadsheetDocument doc = SpreadsheetDocument.Create(path, SpreadsheetDocumentType.Workbook);
+        SheetData sheetData = InitializeSingleSheetWorkbook(doc, "CONTROL DATA");
+
+        AppendSyntheticMetadataAndHeaders(sheetData);
+        AppendSyntheticItemRows(sheetData);
+
+        if (includeTrailingBloat)
+        {
+            AppendTrailingBloatAndUnreachableRow(sheetData);
+        }
+
+        doc.WorkbookPart!.Workbook!.Save();
+        return path;
+    }
+
+    private static void AppendSyntheticMetadataAndHeaders(SheetData sheetData)
+    {
+        sheetData.AppendChild(BuildRow(1, ("A1", "CONTENEDOR"), ("B1", "TEST-999")));
+        sheetData.AppendChild(BuildRow(2, ("A2", "RESPONSABLE:"), ("B2", "Analista Pruebas")));
+        sheetData.AppendChild(BuildRow(3, ("A3", "NACIONALIZACIÓN:"), ("B3", "4100009999")));
+        sheetData.AppendChild(BuildRow(6,
+            ("A6", "TARIMA"), ("B6", "CATEGORIA"), ("C6", "MATERIAL"),
+            ("D6", "DESCRIPCION"), ("E6", "UM"), ("F6", "CANTIDAD"),
+            ("G6", "BULTOS ENTEROS"), ("H6", "UNIDADES POR BULTO"),
+            ("I6", "BULTOS COMPLEMENTOS"), ("J6", "UNIDADES BULTOS COMPLEMENTOS"),
+            ("K6", "TOTAL DE BULTOS"), ("L6", "TOTAL DE UNIDADES"), ("M6", "OBSERVACIONES")));
+    }
+
+    private static void AppendSyntheticItemRows(SheetData sheetData)
+    {
+        sheetData.AppendChild(BuildRow(7,
+            ("A7", "1"), ("B7", "ROPA"), ("C7", "1001"), ("D7", "CAMISA"),
+            ("E7", "UN"), ("F7", "600"), ("G7", "10"), ("H7", "60"),
+            ("K7", "10"), ("L7", "600")));
+        sheetData.AppendChild(BuildRow(8,
+            ("A8", "2"), ("B8", "ROPA"), ("C8", "1002"), ("D8", "PANTALON"),
+            ("E8", "UN"), ("F8", "1200"), ("G8", "6"), ("H8", "192"),
+            ("J8", "48"), ("K8", "6"), ("L8", "1200")));
+        sheetData.AppendChild(BuildRow(9,
+            ("A9", "3"), ("B9", "CALZADO"), ("C9", "1003"), ("D9", "ZAPATO A"),
+            ("E9", "UN"), ("F9", "300"), ("G9", "1"), ("H9", "300"),
+            ("K9", "1"), ("L9", "300"), ("M9", "DOS MATERIALES POR BULTO")));
+        sheetData.AppendChild(BuildRow(10,
+            ("A10", "3"), ("B10", "CALZADO"), ("C10", "1004"), ("D10", "ZAPATO B"),
+            ("E10", "UN"), ("F10", "300"), ("H10", "300"),
+            ("K10", "0"), ("L10", "300"), ("M10", "DOS MATERIALES POR BULTO")));
+        sheetData.AppendChild(BuildRow(11,
+            ("A11", "VARIANTE SUELTA"), ("B11", "ROPA"), ("C11", "1005"), ("D11", "SUELTA"),
+            ("E11", "UN"), ("F11", "10"), ("L11", "10")));
+    }
+
+    private static void AppendTrailingBloatAndUnreachableRow(SheetData sheetData)
+    {
+        for (uint r = 12; r <= 1050; r++)
+        {
+            var emptyRow = new Row { RowIndex = r };
+            emptyRow.AppendChild(new Cell { CellReference = $"A{r}", StyleIndex = 1 });
+            sheetData.AppendChild(emptyRow);
+        }
+
+        sheetData.AppendChild(BuildRow(1060,
+            ("A1060", "99"), ("C1060", "9999"), ("D1060", "SHOULD NOT BE REACHED"),
+            ("G1060", "50"), ("H1060", "10")));
+    }
+
+    private string CreateEdgeCaseQcWorkbook(string filename)
+    {
+        string path = Path.Combine(_tempRoot, filename);
+        using SpreadsheetDocument doc = SpreadsheetDocument.Create(path, SpreadsheetDocumentType.Workbook);
+        SheetData sheetData = InitializeSingleSheetWorkbook(doc, "CONTROL DATA");
+        SharedStringTablePart sstPart = doc.WorkbookPart!.AddNewPart<SharedStringTablePart>();
+        sstPart.SharedStringTable = BuildEdgeCaseSharedStrings();
+
+        sheetData.AppendChild(BuildRow(1, ("A1", "CONTENEDOR"), ("B1", "EDGE-1")));
+        sheetData.AppendChild(BuildRow(6,
+            ("A6", "TARIMA"), ("B6", "MATERIAL PROVEEDOR"), ("C6", "MATERIAL"),
+            ("E6", "DESCRIPCION"), ("G6", "BULTOS ENTEROS"), ("H6", "UNIDADES POR BULTO"),
+            ("J6", "UNIDADES BULTOS COMPLEMENTOS"), ("L6", "BULTOS COMPLEMENTOS"),
+            ("N6", "TOTAL PRK"), ("P6", "DIFERENCIA")));
+
+        sheetData.AppendChild(BuildEdgeRow7());
+        sheetData.AppendChild(BuildEdgeRow8());
+        doc.WorkbookPart.Workbook!.Save();
+        return path;
+    }
+
+    private static SharedStringTable BuildEdgeCaseSharedStrings()
+    {
+        var sst = new SharedStringTable();
+        var richSi = new SharedStringItem();
+        richSi.AppendChild(new Run(new Text("Rich ")));
+        richSi.AppendChild(new Run(new Text("Text Desc")));
+        richSi.AppendChild(new PhoneticRun(new Text("IGNORED_PHONETIC")));
+        sst.AppendChild(richSi);
+        return sst;
+    }
+
+    private static Row BuildEdgeRow7()
+    {
+        var row = new Row { RowIndex = 7 };
+        row.AppendChild(CreateCell("A7", "1", CellValues.String));
+        row.AppendChild(CreateCell("B7", "PROV-SKIP", CellValues.String));
+        row.AppendChild(CreateCell("C7", "MAT-1001", CellValues.String));
+        row.AppendChild(new Cell { CellReference = "E7", DataType = CellValues.SharedString, CellValue = new CellValue("0") });
+        row.AppendChild(CreateCell("G7", "2.5", CellValues.Number));
+        row.AppendChild(CreateCell("H7", "12", CellValues.Number));
+        row.AppendChild(CreateCell("N7", "0", CellValues.Number));
+        row.AppendChild(CreateCell("P7", "#VALUE!", CellValues.Error));
+        return row;
+    }
+
+    private static Row BuildEdgeRow8()
+    {
+        var row = new Row { RowIndex = 8 };
+        row.AppendChild(CreateCell("A8", "2", CellValues.String));
+        row.AppendChild(CreateCell("C8", "MAT-1002", CellValues.String));
+        row.AppendChild(new Cell { CellReference = "E8", DataType = CellValues.InlineString, InlineString = new InlineString(new Text("Inline Desc")) });
+        row.AppendChild(CreateCell("G8", "3.5", CellValues.Number));
+        row.AppendChild(CreateCell("H8", "10", CellValues.Number));
+        row.AppendChild(CreateCell("J8", "-", CellValues.String));
+        row.AppendChild(CreateCell("N8", "5", CellValues.Number));
+        return row;
+    }
+
+    private string CreateSimpleWorkbook(string filename, string[] sheetNames, bool hasVba)
+    {
+        string path = Path.Combine(_tempRoot, filename);
+        SpreadsheetDocumentType type = Path.GetExtension(filename).Equals(".xlsm", StringComparison.OrdinalIgnoreCase)
+            ? SpreadsheetDocumentType.MacroEnabledWorkbook
+            : SpreadsheetDocumentType.Workbook;
+
+        using (SpreadsheetDocument doc = SpreadsheetDocument.Create(path, type))
+        {
+            WorkbookPart wbPart = doc.AddWorkbookPart();
+            wbPart.Workbook = new Workbook();
+            Sheets sheets = wbPart.Workbook.AppendChild(new Sheets());
+            uint id = 1;
+            foreach (string name in sheetNames)
+            {
+                WorksheetPart wsPart = wbPart.AddNewPart<WorksheetPart>();
+                wsPart.Worksheet = new Worksheet(new SheetData());
+                sheets.AppendChild(new Sheet { Id = wbPart.GetIdOfPart(wsPart), SheetId = id++, Name = name });
+            }
+            wbPart.Workbook.Save();
+        }
+
+        if (hasVba)
+        {
+            using ZipArchive zip = ZipFile.Open(path, ZipArchiveMode.Update);
+            ZipArchiveEntry entry = zip.CreateEntry("xl/vbaProject.bin");
+            using StreamWriter writer = new(entry.Open());
+            writer.Write("dummy-vba");
+        }
+
+        return path;
+    }
+
+    private static SheetData InitializeSingleSheetWorkbook(SpreadsheetDocument doc, string sheetName)
+    {
+        WorkbookPart wbPart = doc.AddWorkbookPart();
+        wbPart.Workbook = new Workbook();
+        WorksheetPart wsPart = wbPart.AddNewPart<WorksheetPart>();
+        var sheetData = new SheetData();
+        wsPart.Worksheet = new Worksheet(sheetData);
+        Sheets sheets = wbPart.Workbook.AppendChild(new Sheets());
+        sheets.AppendChild(new Sheet { Id = wbPart.GetIdOfPart(wsPart), SheetId = 1, Name = sheetName });
+        return sheetData;
+    }
+
+    private static Row BuildRow(uint rowIndex, params (string Ref, string Value)[] cells)
+    {
+        var row = new Row { RowIndex = rowIndex };
+        foreach ((string cellRef, string value) in cells)
+        {
+            bool isNum = double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out _);
+            row.AppendChild(CreateCell(cellRef, value, isNum ? CellValues.Number : CellValues.String));
+        }
+        return row;
+    }
+
+    private static Cell CreateCell(string cellRef, string value, CellValues type) =>
+        new() { CellReference = cellRef, DataType = type, CellValue = new CellValue(value) };
+
+    private static bool TryCreateNtfsJunction(string junctionPath, string targetPath)
+    {
+        try
+        {
+            using var process = Process.Start(new ProcessStartInfo
+            {
+                FileName = "cmd.exe",
+                Arguments = $"/c mklink /J \"{junctionPath}\" \"{targetPath}\"",
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+                CreateNoWindow = true
+            });
+            process?.WaitForExit(5000);
+            return process?.ExitCode == 0 && Directory.Exists(junctionPath);
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+    }
+}

@@ -1,0 +1,61 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  web-and-python:
+    name: Web (React/TS) & Python Core
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: 'web/package-lock.json'
+
+      - name: Install Web dependencies
+        run: npm --prefix web ci
+
+      - name: Web typecheck, unit tests, and production build
+        run: |
+          npm --prefix web run lint
+          npm --prefix web run test
+          npm --prefix web run build
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+
+      - name: Install Python dependencies and run pytest
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+          python -m pytest tests -q
+
+  dotnet-desktop:
+    name: .NET 9 Core & WPF Desktop Suite
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 9 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '9.0.x'
+
+      - name: Restore and build .NET solution
+        run: dotnet build src/dotnet/Acr.sln -c Release --nologo
+
+      - name: Run .NET unit & parity tests
+        run: dotnet test src/dotnet/Acr.sln -c Release --no-build --nologo

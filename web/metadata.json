@@ -1,0 +1,7 @@
+{
+  "name": "ClearDock — 3-Way Inventory Reconciliation",
+  "short_name": "ClearDock",
+  "version": "1.0.0",
+  "description": "Universal 3-Way Supply Chain Inventory Reconciliation & Goods Receipt Closure Suite for Purchase Orders (PO 43), Customs Invoices (Doc 41), and Physical Warehouse Dock Counts.",
+  "requestFramePermissions": []
+}

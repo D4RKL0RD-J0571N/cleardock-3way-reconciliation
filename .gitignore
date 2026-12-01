@@ -1,0 +1,70 @@
+# Dependencies
+node_modules/
+web/node_modules/
+.npm/
+.venv/
+env/
+venv/
+ENV/
+
+# Build & Distributables
+build/
+dist/
+dist-portable/
+publish/
+release/
+web/dist/
+*.zip
+*.spec
+*.exe
+[Bb]in/
+[Oo]bj/
+TestResults/
+
+# Environment & Local Secrets
+.env
+.env.*
+!.env.example
+!web/.env.example
+.streamlit/secrets.toml
+firebase*.json
+*.pem
+*.key
+*.secret*
+
+# Editor, IDE & AI Artifacts
+.vs/
+.vscode/
+.idea/
+*.suo
+*.user
+*.userosscache
+*.sln.docstates
+.aistudio/
+public/assets/aistudio/
+.agents/
+.cursor/
+.gemini/
+.claude/
+.windsurf/
+
+# Python & Tests Cache
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Local Workbooks & Non-Public Operational Data
+/data/
+*.xlsm
+*.xlsx
+*.xls
+*.csv
+*.docx
+/docs/drafts/
+/scratch/
+/sandbox_benchmark/
